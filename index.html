@@ -31,6 +31,7 @@
   .status-dot.loading { background: var(--tangerine); animation: pulse 1s infinite; }
   .status-dot.error { background: #c97070; }
   .sync-label { font-size: 0.65rem; color: var(--pink-dark); letter-spacing: 0.06em; opacity: 0.8; }
+  .sync-label.error { color: #ff9a9a; font-weight: 600; opacity: 1; }
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
 
   .main { max-width: 960px; margin: 0 auto; padding: 28px 24px; }
@@ -394,10 +395,30 @@ var skuSubsectionState = {}; // { 'default' | 'wood' | 'emboss': true/false for 
 var openCardIds = {}; // { orderId: true } cards currently expanded; survives re-renders
 var openMsgIds  = {}; // { orderId: true } message panels currently expanded; survives re-renders
 
-// ── Sync helpers ──────────────────────────────────────────────────────────────
-function setSyncLabel(msg) {
+// ── Saving & loading ──────────────────────────────────────────────────────────
+// Google Sheets caps a single cell at 50,000 characters. Large values (the status list
+// had grown past that) are therefore split across several cells: the main key holds a
+// marker like "@@CHUNKS:2" and the pieces live under key~0, key~1, ... Small values are
+// stored exactly as before, so old data keeps loading.
+//
+// Saves go through a hidden iframe form POST (no URL length limit, no CORS preflight).
+// Because the browser cannot read that response, every save is VERIFIED by reading the
+// value back from the server. If it did not stick, the header says so instead of "Synced".
+var CHUNK_SIZE = 40000;
+var CHUNK_MARK = '@@CHUNKS:';
+var RECOVERY_MARK = 'slc_minted_recovery_v2';
+var STATUS_DONE_KEY = 'slc_minted_status_done'; // archive: sorted list of Complete order ids
+var lastDoneJSON = null; // what the server's archive cell currently holds (null = not written yet)
+var postQueue = [];
+var posting = false;
+var saveTokens = {};
+var failedKeys = {};
+
+function setSyncLabel(msg, isError) {
   var el = document.getElementById('sync-label');
-  if (el) el.textContent = msg;
+  if (!el) return;
+  el.textContent = msg;
+  el.className = 'sync-label' + (isError ? ' error' : '');
 }
 
 function scriptURL(params) {
@@ -410,11 +431,8 @@ function scriptURL(params) {
   return parts.join('');
 }
 
-// Saves go through a hidden iframe form POST instead of a GET fetch.
-// GET puts the entire JSON payload in the URL, which Google rejects (400)
-// once the data grows past the URL length limit. Form POST has no such
-// limit and, because it targets an iframe, never triggers a CORS preflight.
-function postToScript(key, value, onDone) {
+function rawPost(key, value, onDone) {
+  var finished = false;
   var frameName = 'post-frame-' + Date.now() + '-' + Math.floor(Math.random() * 100000);
   var iframe = document.createElement('iframe');
   iframe.name = frameName;
@@ -437,132 +455,226 @@ function postToScript(key, value, onDone) {
   }
   document.body.appendChild(form);
 
-  iframe.onload = function() {
+  function finish() {
+    if (finished) return;
+    finished = true;
     if (onDone) onDone();
     setTimeout(function() {
       if (form.parentNode) form.parentNode.removeChild(form);
       if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
     }, 500);
-  };
-
+  }
+  iframe.onload = finish;
+  setTimeout(finish, 25000); // never let one stuck post block the queue
   form.submit();
+}
+
+// Posts run one at a time, in order, so pieces of a split value never collide.
+function queuePost(key, value) {
+  postQueue.push({ key: key, value: value });
+  runQueue();
+}
+function runQueue() {
+  if (posting) return;
+  var job = postQueue.shift();
+  if (!job) return;
+  posting = true;
+  rawPost(job.key, job.value, function() { posting = false; runQueue(); });
+}
+function whenIdle(fn) {
+  if (!posting && postQueue.length === 0) fn();
+  else setTimeout(function() { whenIdle(fn); }, 400);
+}
+
+function rawGet(key) {
+  return fetch(scriptURL({ action: 'get', key: key }))
+    .then(function(r) { return r.json(); })
+    .then(function(d) { return d.value || ''; });
+}
+
+// Reads a value, reassembling it if it was stored in pieces.
+function readKey(key) {
+  return rawGet(key).then(function(v) {
+    if (v.indexOf(CHUNK_MARK) !== 0) return v;
+    var n = parseInt(v.slice(CHUNK_MARK.length), 10);
+    if (!n || n < 1) return '';
+    var gets = [];
+    for (var i = 0; i < n; i++) gets.push(rawGet(key + '~' + i));
+    return Promise.all(gets).then(function(parts) { return parts.join(''); });
+  });
+}
+
+function syncDone(key, ok) {
+  if (ok) delete failedKeys[key]; else failedKeys[key] = true;
+  var bad = Object.keys(failedKeys);
+  if (bad.length) {
+    setSyncLabel('⚠ NOT SAVED to server — do not close this tab', true);
+    setDot('error');
+  } else {
+    setSyncLabel('Saved');
+    setDot('loaded');
+  }
+}
+
+function saveKey(key, val, localVal) {
+  var token = (saveTokens[key] || 0) + 1;
+  saveTokens[key] = token;
+  try { localStorage.setItem(key, (localVal !== undefined ? localVal : val)); localStorage.setItem(key + '__dirty', '1'); } catch(e) {}
+  setSyncLabel('Saving...');
+
+  if (val.length <= CHUNK_SIZE) {
+    queuePost(key, val);
+  } else {
+    var n = Math.ceil(val.length / CHUNK_SIZE);
+    for (var i = 0; i < n; i++) queuePost(key + '~' + i, val.substr(i * CHUNK_SIZE, CHUNK_SIZE));
+    queuePost(key, CHUNK_MARK + n); // marker last, so a half-finished save leaves the old value intact
+  }
+
+  // Verify once the queue is empty. A newer save of the same key supersedes this check.
+  setTimeout(function() {
+    whenIdle(function() {
+      if (saveTokens[key] !== token) return;
+      setTimeout(function() {
+        readKey(key).then(function(serverVal) {
+          if (saveTokens[key] !== token) return;
+          if (serverVal === val) {
+            try { localStorage.removeItem(key + '__dirty'); } catch(e) {}
+            syncDone(key, true);
+          } else {
+            syncDone(key, false);
+          }
+        }).catch(function() {
+          if (saveTokens[key] === token) syncDone(key, false);
+        });
+      }, 1200);
+    });
+  }, 800);
+}
+
+// ── Load, plus recovery of changes that never reached the server ──────────────
+// Statuses are stored as two cells: active ones (Proof/Approved/Production) in STATUS_KEY,
+// and the long tail of Complete orders as a sorted id list in STATUS_DONE_KEY. Old servers
+// that still hold everything in STATUS_KEY load fine, and the next save migrates them.
+function readStatusFromServer() {
+  return Promise.all([readKey(STATUS_KEY), readKey(STATUS_DONE_KEY)]).then(function(r) {
+    var obj = parseObj(r[0]);
+    var ids = [];
+    try { ids = JSON.parse(r[1] || '[]'); } catch(e) { ids = []; }
+    if (Array.isArray(ids)) ids.forEach(function(id) { obj[id] = 'complete'; });
+    lastDoneJSON = r[1] ? r[1] : null;
+    return { raw: JSON.stringify(obj), obj: obj };
+  });
+}
+
+var STORES = [
+  { key: STATUS_KEY,       label: 'Status changes',   get: function() { return statusData; },       set: function(v) { statusData = v; }, read: readStatusFromServer, save: saveStatus, dirtyKeys: [STATUS_KEY, STATUS_DONE_KEY] },
+  { key: NOTES_KEY,        label: 'Production notes', get: function() { return notesData; },        set: function(v) { notesData = v; } },
+  { key: MSG_READ_KEY,     label: 'Read messages',    get: function() { return msgReadData; },      set: function(v) { msgReadData = v; } },
+  { key: PROOF_TIME_KEY,   label: 'Proof times',      get: function() { return proofTimeData; },    set: function(v) { proofTimeData = v; } },
+  { key: PRIVATE_NOTE_KEY, label: 'Private notes',    get: function() { return privateNotesData; }, set: function(v) { privateNotesData = v; } },
+  { key: SKU_OVERRIDE_KEY, label: 'Type overrides',   get: function() { return skuOverrideData; },  set: function(v) { skuOverrideData = v; } }
+];
+
+function parseObj(s) {
+  if (!s) return {};
+  try { var o = JSON.parse(s); return (o && typeof o === 'object') ? o : {}; } catch(e) { return {}; }
 }
 
 function loadPersistedData(callback) {
   setSyncLabel('Syncing...');
-  var statusDone = false, notesDone = false, msgReadDone = false, proofTimeDone = false,
-      privateNoteDone = false, skuOverrideDone = false;
+  var pending = []; // stores where this browser holds changes the server does not have
+  var offline = false;
+  var firstRun = localStorage.getItem(RECOVERY_MARK) !== 'done';
 
-  function checkDone() {
-    if (statusDone && notesDone && msgReadDone && proofTimeDone && privateNoteDone && skuOverrideDone) { setSyncLabel('Synced'); callback(); }
-  }
+  var jobs = STORES.map(function(st) {
+    var reader = st.read ? st.read() : readKey(st.key).then(function(raw) { return { raw: raw, obj: parseObj(raw) }; });
+    return reader.then(function(res) {
+      var serverRaw = res.raw;
+      var server = res.obj;
+      var dirtyKeys = st.dirtyKeys || [st.key];
+      var localRaw = null;
+      try { localRaw = localStorage.getItem(st.key); } catch(e) {}
+      var local = parseObj(localRaw);
+      var dirty = false;
+      try { dirtyKeys.forEach(function(k) { if (localStorage.getItem(k + '__dirty') === '1') dirty = true; }); } catch(e) {}
 
-  fetch(scriptURL({ action: 'get', key: STATUS_KEY }))
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      if (data.value) { try { statusData = JSON.parse(data.value); } catch(e) { statusData = {}; } }
-      else { statusData = {}; }
-      statusDone = true; checkDone();
+      var diff = 0;
+      if (firstRun || dirty) {
+        Object.keys(local).forEach(function(k) {
+          if (JSON.stringify(local[k]) !== JSON.stringify(server[k])) diff++;
+        });
+      }
+      st.set(server);
+      if (diff > 0) {
+        pending.push({ store: st, server: server, local: local, diff: diff, serverRaw: serverRaw });
+      } else {
+        try { localStorage.setItem(st.key, serverRaw); dirtyKeys.forEach(function(k) { localStorage.removeItem(k + '__dirty'); }); } catch(e) {}
+      }
     }).catch(function() {
-      try { var s = localStorage.getItem(STATUS_KEY); if (s) statusData = JSON.parse(s); } catch(e) {}
-      statusDone = true; checkDone();
+      offline = true;
+      st.set(parseObj((function() { try { return localStorage.getItem(st.key); } catch(e) { return ''; } })()));
     });
+  });
 
-  fetch(scriptURL({ action: 'get', key: NOTES_KEY }))
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      if (data.value) { try { notesData = JSON.parse(data.value); } catch(e) { notesData = {}; } }
-      else { notesData = {}; }
-      notesDone = true; checkDone();
-    }).catch(function() {
-      try { var n = localStorage.getItem(NOTES_KEY); if (n) notesData = JSON.parse(n); } catch(e) {}
-      notesDone = true; checkDone();
-    });
+  Promise.all(jobs).then(function() {
+    if (offline) { setSyncLabel('Offline — showing this browser’s copy, changes will not sync', true); setDot('error'); }
+    else setSyncLabel('Synced');
+    if (pending.length) showRecoveryBanner(pending);
+    else if (!offline) { try { localStorage.setItem(RECOVERY_MARK, 'done'); } catch(e) {} }
+    callback();
+  });
+}
 
-  fetch(scriptURL({ action: 'get', key: MSG_READ_KEY }))
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      if (data.value) { try { msgReadData = JSON.parse(data.value); } catch(e) { msgReadData = {}; } }
-      else { msgReadData = {}; }
-      msgReadDone = true; checkDone();
-    }).catch(function() {
-      try { var m = localStorage.getItem(MSG_READ_KEY); if (m) msgReadData = JSON.parse(m); } catch(e) {}
-      msgReadDone = true; checkDone();
-    });
+function showRecoveryBanner(pending) {
+  var old = document.getElementById('recovery-banner');
+  if (old) old.remove();
+  var lines = pending.map(function(p) { return p.store.label + ': ' + p.diff; }).join(' · ');
+  var bar = document.createElement('div');
+  bar.id = 'recovery-banner';
+  bar.style.cssText = 'position:sticky;top:0;z-index:200;background:#fff4e0;border-bottom:2px solid var(--tangerine);padding:12px 24px;font-size:0.8rem;color:var(--text);display:flex;gap:12px;align-items:center;flex-wrap:wrap;';
+  bar.innerHTML = '<span style="flex:1;min-width:260px;"><strong>This browser has changes the server does not have</strong> (' + esc(lines) + '). ' +
+    'Push them if this is the browser you were working in. Discard them if the server copy is newer.</span>' +
+    '<button class="btn btn-navy" id="recover-push">Push to server</button>' +
+    '<button class="btn btn-outline" id="recover-discard">Discard, use server</button>';
+  document.body.insertBefore(bar, document.body.firstChild);
 
-  fetch(scriptURL({ action: 'get', key: PROOF_TIME_KEY }))
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      if (data.value) { try { proofTimeData = JSON.parse(data.value); } catch(e) { proofTimeData = {}; } }
-      else { proofTimeData = {}; }
-      proofTimeDone = true; checkDone();
-    }).catch(function() {
-      try { var p = localStorage.getItem(PROOF_TIME_KEY); if (p) proofTimeData = JSON.parse(p); } catch(e) {}
-      proofTimeDone = true; checkDone();
+  document.getElementById('recover-push').onclick = function() {
+    pending.forEach(function(p) {
+      var merged = {};
+      Object.keys(p.server).forEach(function(k) { merged[k] = p.server[k]; });
+      Object.keys(p.local).forEach(function(k) { merged[k] = p.local[k]; }); // this browser wins
+      p.store.set(merged);
+      (p.store.save || function() { saveKey(p.store.key, JSON.stringify(merged)); })();
     });
-
-  fetch(scriptURL({ action: 'get', key: PRIVATE_NOTE_KEY }))
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      if (data.value) { try { privateNotesData = JSON.parse(data.value); } catch(e) { privateNotesData = {}; } }
-      else { privateNotesData = {}; }
-      privateNoteDone = true; checkDone();
-    }).catch(function() {
-      try { var pn = localStorage.getItem(PRIVATE_NOTE_KEY); if (pn) privateNotesData = JSON.parse(pn); } catch(e) {}
-      privateNoteDone = true; checkDone();
+    try { localStorage.setItem(RECOVERY_MARK, 'done'); } catch(e) {}
+    bar.remove();
+    if (ordersData.length) { renderOrders(); }
+  };
+  document.getElementById('recover-discard').onclick = function() {
+    pending.forEach(function(p) {
+      try { localStorage.setItem(p.store.key, JSON.stringify(p.server)); (p.store.dirtyKeys || [p.store.key]).forEach(function(k) { localStorage.removeItem(k + '__dirty'); }); } catch(e) {}
     });
-
-  fetch(scriptURL({ action: 'get', key: SKU_OVERRIDE_KEY }))
-    .then(function(r) { return r.json(); })
-    .then(function(data) {
-      if (data.value) { try { skuOverrideData = JSON.parse(data.value); } catch(e) { skuOverrideData = {}; } }
-      else { skuOverrideData = {}; }
-      skuOverrideDone = true; checkDone();
-    }).catch(function() {
-      try { var so = localStorage.getItem(SKU_OVERRIDE_KEY); if (so) skuOverrideData = JSON.parse(so); } catch(e) {}
-      skuOverrideDone = true; checkDone();
-    });
+    try { localStorage.setItem(RECOVERY_MARK, 'done'); } catch(e) {}
+    bar.remove();
+  };
 }
 
 function saveStatus() {
-  var val = JSON.stringify(statusData);
-  try { localStorage.setItem(STATUS_KEY, val); } catch(e) {}
-  setSyncLabel('Saving...');
-  postToScript(STATUS_KEY, val, function() { setSyncLabel('Saved'); });
+  var active = {}, done = [];
+  Object.keys(statusData).forEach(function(id) {
+    if (statusData[id] === 'complete') done.push(id); else active[id] = statusData[id];
+  });
+  done.sort();
+  var doneJSON = JSON.stringify(done);
+  // Archive first, active list last: if anything fails midway the old data is still intact.
+  if (doneJSON !== lastDoneJSON) { lastDoneJSON = doneJSON; saveKey(STATUS_DONE_KEY, doneJSON); }
+  saveKey(STATUS_KEY, JSON.stringify(active), JSON.stringify(statusData));
 }
-
-function saveNotes() {
-  var val = JSON.stringify(notesData);
-  try { localStorage.setItem(NOTES_KEY, val); } catch(e) {}
-  setSyncLabel('Saving...');
-  postToScript(NOTES_KEY, val, function() { setSyncLabel('Saved'); });
-}
-
-function saveMsgRead() {
-  var val = JSON.stringify(msgReadData);
-  try { localStorage.setItem(MSG_READ_KEY, val); } catch(e) {}
-  postToScript(MSG_READ_KEY, val, null);
-}
-
-function saveProofTime() {
-  var val = JSON.stringify(proofTimeData);
-  try { localStorage.setItem(PROOF_TIME_KEY, val); } catch(e) {}
-  postToScript(PROOF_TIME_KEY, val, null);
-}
-
-function savePrivateNotes() {
-  var val = JSON.stringify(privateNotesData);
-  try { localStorage.setItem(PRIVATE_NOTE_KEY, val); } catch(e) {}
-  setSyncLabel('Saving...');
-  postToScript(PRIVATE_NOTE_KEY, val, function() { setSyncLabel('Saved'); });
-}
-
-function saveSkuOverride() {
-  var val = JSON.stringify(skuOverrideData);
-  try { localStorage.setItem(SKU_OVERRIDE_KEY, val); } catch(e) {}
-  setSyncLabel('Saving...');
-  postToScript(SKU_OVERRIDE_KEY, val, function() { setSyncLabel('Saved'); });
-}
+function saveNotes()        { saveKey(NOTES_KEY,        JSON.stringify(notesData)); }
+function saveMsgRead()      { saveKey(MSG_READ_KEY,     JSON.stringify(msgReadData)); }
+function saveProofTime()    { saveKey(PROOF_TIME_KEY,   JSON.stringify(proofTimeData)); }
+function savePrivateNotes() { saveKey(PRIVATE_NOTE_KEY, JSON.stringify(privateNotesData)); }
+function saveSkuOverride()  { saveKey(SKU_OVERRIDE_KEY, JSON.stringify(skuOverrideData)); }
 
 // ── Sheet loading ─────────────────────────────────────────────────────────────
 function setDot(state) { document.getElementById('status-dot').className = 'status-dot ' + state; }
@@ -1382,6 +1494,10 @@ function flashCopied(btnId) {
   btn.textContent = '✓ Copied!';
   setTimeout(function() { btn.classList.remove('copied'); btn.textContent = orig; }, 1800);
 }
+
+window.addEventListener('beforeunload', function(e) {
+  if (posting || postQueue.length || Object.keys(failedKeys).length) { e.preventDefault(); e.returnValue = ''; }
+});
 
 loadOrders();
 </script>
