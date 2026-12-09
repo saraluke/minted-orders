@@ -217,8 +217,32 @@
     <span class="sync-label" id="sync-label"></span>
     <span class="status-dot" id="status-dot"></span>
     <button id="refresh-btn" onclick="loadOrders()">↺ Refresh</button>
+    <button id="restore-notes-btn" style="background:transparent;border:1px solid var(--pink-dark);color:var(--pink-light);padding:6px 14px;border-radius:3px;font-family:'Montserrat',sans-serif;font-size:0.7rem;letter-spacing:0.08em;text-transform:uppercase;cursor:pointer;" onclick="document.getElementById('restore-notes-file').click()">Restore notes</button>
+    <input type="file" id="restore-notes-file" accept=".json,application/json" style="display:none" onchange="restoreNotesFromFile(this)">
   </div>
 </header>
+<script>
+// Restores production notes from a saved JSON file ({ orderId: noteText }).
+// Notes already on screen win on conflict; anything missing is filled in from the file.
+function restoreNotesFromFile(input) {
+  var file = input.files && input.files[0];
+  if (!file) return;
+  var reader = new FileReader();
+  reader.onload = function() {
+    var incoming;
+    try { incoming = JSON.parse(reader.result); } catch(e) { alert('That file is not valid JSON.'); input.value = ''; return; }
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) { alert('That file does not hold notes.'); input.value = ''; return; }
+    var before = Object.keys(notesData).length;
+    notesData = Object.assign({}, incoming, notesData);
+    var added = Object.keys(notesData).length - before;
+    saveNotes();
+    renderOrders();
+    alert('Restored notes. ' + Object.keys(notesData).length + ' orders now have notes (' + added + ' added from the file).');
+    input.value = '';
+  };
+  reader.readAsText(file);
+}
+</script>
 
 <div class="main">
   <div id="toolbar" style="display:none">
