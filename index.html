@@ -403,7 +403,8 @@ var SKU_CORRECTIONS = {
   'S25707': 'northpole-address2-wood',
   'S25663': 'lily-oliver-wood',
   'S25676': 'hayesford-snowflake-wood',
-  'S25711': 'edmundson-wood'
+  'S25711': 'edmundson-wood',
+  'S25685': 'forest-hill-christmas-wood'
 };
 
 var ordersData   = [];
@@ -530,21 +531,69 @@ function readKey(key) {
   });
 }
 
+// Reliability: every save remembers exactly what it sent, so a failed save can be resent
+// automatically. Until the server confirms, a red banner stays on screen with a Retry button.
+var lastSave = {};       // key -> { val, localVal } of the most recent save
+var retryAttempts = {};  // key -> automatic retries so far
+
 function syncDone(key, ok) {
-  if (ok) delete failedKeys[key]; else failedKeys[key] = true;
+  if (ok) { delete failedKeys[key]; delete retryAttempts[key]; } else failedKeys[key] = true;
   var bad = Object.keys(failedKeys);
   if (bad.length) {
-    setSyncLabel('⚠ NOT SAVED to server — do not close this tab', true);
+    setSyncLabel('NOT SAVED to server - do not close this tab', true);
     setDot('error');
   } else {
     setSyncLabel('Saved');
     setDot('loaded');
   }
+  showSaveBanner();
+}
+
+function showSaveBanner() {
+  var bad = Object.keys(failedKeys);
+  var bar = document.getElementById('save-banner');
+  if (!bad.length) { if (bar) bar.remove(); return; }
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'save-banner';
+    bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:999;background:#b85c5c;color:white;padding:10px 16px;font-size:0.8rem;display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;';
+    document.body.appendChild(bar);
+  }
+  bar.innerHTML = '';
+  var txt = document.createElement('span');
+  txt.textContent = 'NOT SAVED TO SERVER: ' + bad.length + ' save(s) waiting. Your changes are kept in this browser. Keep this tab open.';
+  var btn = document.createElement('button');
+  btn.textContent = 'Retry now';
+  btn.style.cssText = 'background:white;color:#b85c5c;border:none;padding:6px 12px;border-radius:3px;cursor:pointer;font-weight:600;';
+  btn.onclick = retryFailedSaves;
+  bar.appendChild(txt);
+  bar.appendChild(btn);
+}
+
+function retryFailedSaves() {
+  Object.keys(failedKeys).forEach(function(k) {
+    retryAttempts[k] = 0;
+    var s = lastSave[k];
+    if (s) saveKey(k, s.val, s.localVal);
+  });
+}
+
+// Resend a failed save after a growing pause (2s, 4s, 6s ... up to 30s), up to 6 times.
+function scheduleRetry(key) {
+  var n = (retryAttempts[key] || 0) + 1;
+  retryAttempts[key] = n;
+  if (n > 6) { showSaveBanner(); return; }
+  setTimeout(function() {
+    var s = lastSave[key];
+    if (!s || !failedKeys[key]) return;
+    saveKey(key, s.val, s.localVal);
+  }, Math.min(30000, 2000 * n));
 }
 
 function saveKey(key, val, localVal) {
   var token = (saveTokens[key] || 0) + 1;
   saveTokens[key] = token;
+  lastSave[key] = { val: val, localVal: localVal };
   try { localStorage.setItem(key, (localVal !== undefined ? localVal : val)); localStorage.setItem(key + '__dirty', '1'); } catch(e) {}
   setSyncLabel('Saving...');
 
@@ -568,9 +617,10 @@ function saveKey(key, val, localVal) {
             syncDone(key, true);
           } else {
             syncDone(key, false);
+            scheduleRetry(key);
           }
         }).catch(function() {
-          if (saveTokens[key] === token) syncDone(key, false);
+          if (saveTokens[key] === token) { syncDone(key, false); scheduleRetry(key); }
         });
       }, 1200);
     });
@@ -598,7 +648,8 @@ var STORES = [
   { key: MSG_READ_KEY,     label: 'Read messages',    get: function() { return msgReadData; },      set: function(v) { msgReadData = v; } },
   { key: PROOF_TIME_KEY,   label: 'Proof times',      get: function() { return proofTimeData; },    set: function(v) { proofTimeData = v; } },
   { key: PRIVATE_NOTE_KEY, label: 'Private notes',    get: function() { return privateNotesData; }, set: function(v) { privateNotesData = v; } },
-  { key: SKU_OVERRIDE_KEY, label: 'Type overrides',   get: function() { return skuOverrideData; },  set: function(v) { skuOverrideData = v; } }
+  { key: SKU_OVERRIDE_KEY, label: 'Type overrides',   get: function() { return skuOverrideData; },  set: function(v) { skuOverrideData = v; } },
+  { key: NOTE_DATES_KEY,   label: 'Note dates',        get: function() { return noteDatesData; },    set: function(v) { noteDatesData = v; } }
 ];
 
 function parseObj(s) {
@@ -696,7 +747,76 @@ function saveStatus() {
   if (doneJSON !== lastDoneJSON) { lastDoneJSON = doneJSON; saveKey(STATUS_DONE_KEY, doneJSON); }
   saveKey(STATUS_KEY, JSON.stringify(active), JSON.stringify(statusData));
 }
-function saveNotes()        { saveKey(NOTES_KEY,        JSON.stringify(notesData)); }
+// ── Note dates and archiving ─────────────────────────────────────────────────
+// Every production note gets a date (the day its text last changed). Notes older than
+// ARCHIVE_DAYS move into a monthly archive store. Archives are append-only, and a note only
+// leaves the active list after its archive copy has been read back from the server.
+var NOTE_DATES_KEY = 'slc_minted_note_dates';      // { orderId: 'YYYY-MM-DD' }
+var ARCHIVE_PREFIX = 'slc_minted_notes_archive_';  // + 'YYYY-MM' -> { orderId: { note, date } }
+var ARCHIVE_DAYS = 42;
+var noteDatesData = {};
+var notesSnapshot = {}; // notes as of the last load or save, to spot what changed
+
+function dayStamp(d) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function saveNotes() {
+  var today = dayStamp(new Date());
+  Object.keys(notesData).forEach(function(id) {
+    if (notesSnapshot[id] !== notesData[id] || !noteDatesData[id]) noteDatesData[id] = today;
+  });
+  notesSnapshot = Object.assign({}, notesData);
+  saveKey(NOTES_KEY, JSON.stringify(notesData));
+  saveKey(NOTE_DATES_KEY, JSON.stringify(noteDatesData));
+}
+
+// Notes that have never been dated (everything saved before this update) start their clock today.
+function stampUndatedNotes() {
+  var today = dayStamp(new Date()), stamped = false;
+  Object.keys(notesData).forEach(function(id) {
+    if (!noteDatesData[id]) { noteDatesData[id] = today; stamped = true; }
+  });
+  if (stamped) saveKey(NOTE_DATES_KEY, JSON.stringify(noteDatesData));
+}
+
+function archiveOldNotes() {
+  var cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - ARCHIVE_DAYS);
+  var cutoffStamp = dayStamp(cutoff);
+  var byMonth = {};
+  Object.keys(notesData).forEach(function(id) {
+    var d = noteDatesData[id];
+    if (!d || d >= cutoffStamp) return;
+    var m = d.slice(0, 7);
+    if (!byMonth[m]) byMonth[m] = {};
+    byMonth[m][id] = { note: notesData[id], date: d };
+  });
+  Object.keys(byMonth).forEach(function(m) { archiveMonth(m, byMonth[m]); });
+}
+
+function archiveMonth(m, entries) {
+  var key = ARCHIVE_PREFIX + m;
+  readKey(key).then(function(raw) {
+    var existing = parseObj(raw);
+    var merged = Object.assign({}, entries, existing); // what is already archived always wins
+    var json = JSON.stringify(merged);
+    saveKey(key, json);
+    setTimeout(function() {
+      whenIdle(function() {
+        setTimeout(function() {
+          readKey(key).then(function(back) {
+            if (back !== json) return; // not confirmed: leave the notes where they are, try again next load
+            Object.keys(entries).forEach(function(id) {
+              delete notesData[id]; delete noteDatesData[id]; delete notesSnapshot[id];
+            });
+            saveNotes();
+          }).catch(function() {});
+        }, 1200);
+      });
+    }, 800);
+  }).catch(function() {});
+}
 function saveMsgRead()      { saveKey(MSG_READ_KEY,     JSON.stringify(msgReadData)); }
 function saveProofTime()    { saveKey(PROOF_TIME_KEY,   JSON.stringify(proofTimeData)); }
 function savePrivateNotes() { saveKey(PRIVATE_NOTE_KEY, JSON.stringify(privateNotesData)); }
@@ -856,6 +976,9 @@ function loadOrders() {
           return;
         }
         setDot('loaded');
+        stampUndatedNotes();
+        notesSnapshot = Object.assign({}, notesData);
+        archiveOldNotes();
         renderOrders();
         document.getElementById('toolbar').style.display = 'block';
         updateSelectionUI();
